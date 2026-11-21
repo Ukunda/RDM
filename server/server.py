@@ -43,8 +43,18 @@ from fastapi.middleware.cors import CORSMiddleware
 SERVER_HOST = os.getenv("RDM_HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("RDM_PORT", "8765"))
 UPLOAD_DIR = Path(os.getenv("RDM_UPLOAD_DIR", "./uploads"))
-MAX_FILE_SIZE = int(os.getenv("RDM_MAX_FILE_SIZE_MB", "500")) * 1024 * 1024  # bytes
+MAX_FILE_SIZE = int(os.getenv("RDM_MAX_FILE_SIZE_MB", "200")) * 1024 * 1024  # bytes
+MAX_ROOM_STORAGE = int(os.getenv("RDM_MAX_ROOM_STORAGE_MB", "2000")) * 1024 * 1024  # bytes per room
+MAX_ROOMS = int(os.getenv("RDM_MAX_ROOMS", "20"))
 ROOM_EXPIRY_SECONDS = int(os.getenv("RDM_ROOM_EXPIRY_SECONDS", "14400"))  # 4 hours
+# Optional shared secret. When set, creating or joining a room requires the
+# X-RDM-Key header to match — keeps strangers off a publicly reachable server.
+ACCESS_KEY = os.getenv("RDM_ACCESS_KEY", "").strip()
+# Comma-separated browser origins allowed via CORS. The desktop client doesn't
+# need CORS at all, so it's off unless explicitly configured.
+CORS_ORIGINS = [o.strip() for o in os.getenv("RDM_CORS_ORIGINS", "").split(",") if o.strip()]
+MIN_CHUNK_SIZE = 256 * 1024
+MAX_CHUNK_SIZE = 16 * 1024 * 1024
 CLEANUP_INTERVAL = 300  # 5 minutes
 UPLOAD_STALE_SECONDS = 1800  # 30 minutes — incomplete chunked uploads older than this get cleaned up
 MAX_JOIN_ATTEMPTS = 5
@@ -95,6 +105,7 @@ class Room:
     pending_prefetch_request: Optional[dict] = None      # {target_uid, tried: []}
     pending_uploads: dict = field(default_factory=dict)  # upload_id -> chunked upload metadata
     queue: list = field(default_factory=list)             # ordered list of queued videos [{video_id, filename, added_by, added_by_name}]
+    tokens: dict = field(default_factory=dict)            # secret access token -> user_id (never broadcast)
     playback_state: dict = field(default_factory=lambda: {
         "playing": False,
         "position": 0.0,       # 0.0 - 1.0
@@ -108,6 +119,17 @@ class Room:
     @property
     def is_expired(self) -> bool:
         return (time.time() - self.last_activity) > ROOM_EXPIRY_SECONDS
+
+    def issue_token(self, user_id: str) -> str:
+        token = secrets.token_urlsafe(24)
+        self.tokens[token] = user_id
+        return token
+
+    def storage_used(self) -> int:
+        """Bytes stored or reserved by in-progress uploads in this room."""
+        done = sum(meta.get("size", 0) for meta in self.videos.values())
+        pending = sum(up.get("file_size", 0) for up in self.pending_uploads.values())
+        return done + pending
 
     def user_list(self) -> list:
         return [
@@ -135,9 +157,9 @@ class ServerState:
     def generate_room_code(self) -> str:
         """Generate a unique room code like 'ABCDE-12345-FGHIJ'."""
         while True:
-            p1 = ''.join(random.choices(string.ascii_uppercase, k=5))
-            p2 = ''.join(random.choices(string.digits, k=5))
-            p3 = ''.join(random.choices(string.ascii_uppercase, k=5))
+            p1 = ''.join(secrets.choice(string.ascii_uppercase) for _ in range(5))
+            p2 = ''.join(secrets.choice(string.digits) for _ in range(5))
+            p3 = ''.join(secrets.choice(string.ascii_uppercase) for _ in range(5))
             code = f"{p1}-{p2}-{p3}"
             if code not in self.rooms:
                 return code
@@ -267,12 +289,26 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="RDM Watch Together Server", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+def require_access_key(request: Request):
+    """Reject the request unless it carries the server's access key (if one is configured)."""
+    if not ACCESS_KEY:
+        return
+    provided = request.headers.get("x-rdm-key", "")
+    if not secrets.compare_digest(provided.encode(), ACCESS_KEY.encode()):
+        raise HTTPException(401, "Invalid or missing server access key")
+
+
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 # ============================================================================
 # REST Endpoints
@@ -281,12 +317,20 @@ app.add_middleware(
 @app.get("/health")
 async def health():
     """Health check endpoint."""
-    return {"status": "ok", "rooms": len(state.rooms)}
+    return {"status": "ok", "key_required": bool(ACCESS_KEY)}
 
 
 @app.post("/rooms")
 async def create_room(request: Request):
     """Create a new room. Body: { password: str, username: str }"""
+    require_access_key(request)
+    ip = client_ip(request)
+    if not state.check_rate_limit(ip):
+        raise HTTPException(429, "Too many attempts. Try again later.")
+    state.record_join_attempt(ip)
+    if len(state.rooms) >= MAX_ROOMS:
+        raise HTTPException(503, "Server is full. Try again later.")
+
     body = await request.json()
     password = body.get("password", "").strip()
     username = body.get("username", "").strip()
@@ -303,6 +347,7 @@ async def create_room(request: Request):
     return {
         "room_code": room.room_code,
         "user_id": user_id,
+        "token": room.issue_token(user_id),
         "host_id": room.host_id,
     }
 
@@ -310,12 +355,13 @@ async def create_room(request: Request):
 @app.post("/rooms/{room_code}/join")
 async def join_room(room_code: str, request: Request):
     """Join a room. Body: { password: str, username: str }"""
-    client_ip = request.client.host if request.client else "unknown"
+    require_access_key(request)
+    ip = client_ip(request)
 
-    if not state.check_rate_limit(client_ip):
+    if not state.check_rate_limit(ip):
         raise HTTPException(429, "Too many join attempts. Try again later.")
 
-    state.record_join_attempt(client_ip)
+    state.record_join_attempt(ip)
 
     body = await request.json()
     password = body.get("password", "")
@@ -336,6 +382,7 @@ async def join_room(room_code: str, request: Request):
     return {
         "room_code": room.room_code,
         "user_id": user_id,
+        "token": room.issue_token(user_id),
         "host_id": room.host_id,
         "users": room.user_list(),
         "playback_state": room.playback_state,
@@ -351,6 +398,7 @@ async def join_room(room_code: str, request: Request):
 async def upload_video(
     room_code: str,
     user_id: str = Form(...),
+    token: str = Form(""),
     file: UploadFile = File(...),
 ):
     """Upload a video clip to a room for streaming to other users."""
@@ -358,8 +406,10 @@ async def upload_video(
         raise HTTPException(404, "Room not found")
 
     room = state.rooms[room_code]
-    if user_id not in room.users:
+    if user_id not in room.users or room.tokens.get(token) != user_id:
         raise HTTPException(403, "Not a member of this room")
+    if room.storage_used() >= MAX_ROOM_STORAGE:
+        raise HTTPException(507, "Room storage limit reached")
 
     room.touch()
 
@@ -435,19 +485,27 @@ async def init_chunked_upload(room_code: str, request: Request):
     """Initialize a resumable chunked upload. Returns an upload_id."""
     body = await request.json()
     user_id = body.get("user_id")
-    filename = Path(body.get("filename", "unknown")).name  # Strip directory components
-    file_size = body.get("file_size", 0)
-    chunk_size = body.get("chunk_size", 5 * 1024 * 1024)
+    token = body.get("token") or ""
+    filename = Path(str(body.get("filename", "unknown"))).name  # Strip directory components
+    try:
+        file_size = int(body.get("file_size", 0))
+        chunk_size = int(body.get("chunk_size", 5 * 1024 * 1024))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Invalid file_size or chunk_size")
+    # Clamp so a client can't force millions of tiny chunks or huge in-memory bodies
+    chunk_size = max(MIN_CHUNK_SIZE, min(chunk_size, MAX_CHUNK_SIZE))
 
     if room_code not in state.rooms:
         raise HTTPException(404, "Room not found")
     room = state.rooms[room_code]
-    if user_id not in room.users:
+    if user_id not in room.users or room.tokens.get(token) != user_id:
         raise HTTPException(403, "Not a member of this room")
     if file_size > MAX_FILE_SIZE:
         raise HTTPException(413, f"File too large (max {MAX_FILE_SIZE // (1024*1024)}MB)")
     if file_size <= 0:
         raise HTTPException(400, "Invalid file size")
+    if room.storage_used() + file_size > MAX_ROOM_STORAGE:
+        raise HTTPException(507, "Room storage limit reached")
 
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -468,6 +526,7 @@ async def init_chunked_upload(room_code: str, request: Request):
         "chunks_dir": str(chunks_dir),
         "started_at": time.time(),
         "received_chunks": set(),
+        "chunk_sizes": {},
         "received_bytes": 0,
     }
     room.touch()
@@ -488,23 +547,31 @@ async def upload_chunk(room_code: str, upload_id: str, index: int, request: Requ
     if index < 0 or index >= upload["total_chunks"]:
         raise HTTPException(400, f"Invalid chunk index: {index}")
 
+    # Reject oversized bodies before reading them into memory
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > upload["chunk_size"]:
+        raise HTTPException(413, "Chunk larger than negotiated chunk_size")
+
     body = await request.body()
     if not body:
         raise HTTPException(400, "Empty chunk")
+    if len(body) > upload["chunk_size"]:
+        raise HTTPException(413, "Chunk larger than negotiated chunk_size")
 
     chunk_path = Path(upload["chunks_dir"]) / f"{index:06d}.part"
 
-    if index not in upload["received_chunks"]:
-        # Only check size limit for new chunks (not retransmissions)
-        if upload["received_bytes"] + len(body) > MAX_FILE_SIZE:
-            raise HTTPException(413, f"File too large (max {MAX_FILE_SIZE // (1024*1024)}MB)")
+    # Retransmissions replace the earlier copy, so account for the size difference
+    previous = upload["chunk_sizes"].get(index, 0)
+    new_total = upload["received_bytes"] - previous + len(body)
+    if new_total > upload["file_size"] or new_total > MAX_FILE_SIZE:
+        raise HTTPException(413, "Upload exceeds declared file size")
 
     async with aiofiles.open(chunk_path, "wb") as f:
         await f.write(body)
 
-    if index not in upload["received_chunks"]:
-        upload["received_chunks"].add(index)
-        upload["received_bytes"] += len(body)
+    upload["received_chunks"].add(index)
+    upload["chunk_sizes"][index] = len(body)
+    upload["received_bytes"] = new_total
 
     room.touch()
     return {"index": index, "received_bytes": len(body)}
@@ -598,12 +665,18 @@ async def complete_chunked_upload(room_code: str, upload_id: str):
 
 
 @app.get("/rooms/{room_code}/videos/{video_id}")
-async def stream_video(room_code: str, video_id: str, request: Request):
-    """Stream a video file with HTTP range request support for chunked playback."""
+async def stream_video(room_code: str, video_id: str, request: Request, t: str = ""):
+    """Stream a video file with HTTP range request support for chunked playback.
+
+    Requires ?t=<token> — the per-user secret issued by create/join — so a leaked
+    URL is useless outside the room.
+    """
     if room_code not in state.rooms:
         raise HTTPException(404, "Room not found")
 
     room = state.rooms[room_code]
+    if not t or t not in room.tokens:
+        raise HTTPException(403, "Missing or invalid access token")
     room.touch()
     video_meta = room.videos.get(video_id)
     if not video_meta:
@@ -1033,6 +1106,9 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
                     except Exception:
                         pass
                     room.users.pop(target_id, None)
+                    # Revoke the kicked user's stream/upload tokens
+                    for tok in [k for k, v in room.tokens.items() if v == target_id]:
+                        del room.tokens[tok]
                     log.info(f"Host '{username}' kicked '{target_name}' from room {room_code}")
                     # Notify remaining users
                     await broadcast(room, {

@@ -164,6 +164,7 @@ class ConfigManager:
             "session": {
                 "server_ip": "",
                 "server_port": "8765",
+                "server_key": "",
                 "username": "",
                 "last_room_code": "",
             },
@@ -1655,6 +1656,12 @@ class SessionPanel(QFrame):
         server_row.addWidget(self.server_port_input)
         conn_layout.addLayout(server_row)
 
+        # Optional server access key (only needed if the server sets RDM_ACCESS_KEY)
+        self.server_key_input = self._make_input(
+            session_cfg.get("server_key", ""), "Server key (optional)", password=True
+        )
+        conn_layout.addWidget(self.server_key_input)
+
         # Test connection button
         self.test_btn = QPushButton("Test Connection")
         self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1991,6 +1998,7 @@ class SessionPanel(QFrame):
         session_cfg = self.config_manager.get("session") or {}
         session_cfg["server_ip"] = self.server_ip_input.text().strip()
         session_cfg["server_port"] = self.server_port_input.text().strip() or "8765"
+        session_cfg["server_key"] = self.server_key_input.text().strip()
         session_cfg["username"] = self.username_input.text().strip()
         self.config_manager.set("session", session_cfg)
 
@@ -2056,7 +2064,7 @@ class SessionPanel(QFrame):
             return
         self.session_client = SessionClient()
         self._connect_signals()
-        self.session_client.create_room(server, username, password)
+        self.session_client.create_room(server, username, password, self.server_key_input.text())
 
     def _join_room(self):
         if not SESSION_AVAILABLE:
@@ -2091,7 +2099,7 @@ class SessionPanel(QFrame):
             return
         self.session_client = SessionClient()
         self._connect_signals()
-        self.session_client.join_room(server, username, room_code, password)
+        self.session_client.join_room(server, username, room_code, password, self.server_key_input.text())
 
     def _disconnect(self):
         if self.session_client:

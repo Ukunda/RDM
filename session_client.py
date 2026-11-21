@@ -16,6 +16,7 @@ import shutil
 import concurrent.futures
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from PySide6.QtCore import QObject, Signal
 
@@ -131,6 +132,8 @@ class SessionClient:
         self._server_url: Optional[str] = None
         self._room_code: Optional[str] = None
         self._user_id: Optional[str] = None
+        self._token: Optional[str] = None       # Secret per-user token for streams/uploads
+        self._access_key: str = ""              # Optional server access key (X-RDM-Key)
         self._username: Optional[str] = None
         self._host_id: Optional[str] = None
 
@@ -193,7 +196,9 @@ class SessionClient:
             resp = requests.get(f"{url}/health", timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
-                return True, f"Server OK — {data.get('rooms', 0)} active rooms"
+                if data.get("key_required"):
+                    return True, "Server OK — access key required"
+                return True, "Server OK"
             return False, f"Server returned {resp.status_code}"
         except requests.ConnectionError:
             return False, "Cannot reach server"
@@ -202,8 +207,9 @@ class SessionClient:
         except Exception as e:
             return False, str(e)
 
-    def create_room(self, server_url: str, username: str, password: str):
+    def create_room(self, server_url: str, username: str, password: str, access_key: str = ""):
         """Create a new room on the server, then connect via WebSocket."""
+        self._access_key = access_key.strip()
         self._shutting_down = False
         self._reconnect_attempts = 0
         self._last_password = password
@@ -214,8 +220,9 @@ class SessionClient:
             daemon=True,
         ).start()
 
-    def join_room(self, server_url: str, username: str, room_code: str, password: str):
+    def join_room(self, server_url: str, username: str, room_code: str, password: str, access_key: str = ""):
         """Join an existing room, then connect via WebSocket."""
+        self._access_key = access_key.strip()
         self._shutting_down = False
         self._reconnect_attempts = 0
         self._last_password = password
@@ -242,6 +249,7 @@ class SessionClient:
         self._connected = False
         self._room_code = None
         self._user_id = None
+        self._token = None
         self._username = None
         self._host_id = None
         self._videos.clear()
@@ -375,6 +383,7 @@ class SessionClient:
             resp = requests.post(
                 f"{self._server_url}/rooms/{self._room_code}/join",
                 json={"password": self._last_password or "", "username": self._username},
+                headers=self._auth_headers(),
                 timeout=10,
             )
             if self._shutting_down:  # Re-check after blocking call
@@ -382,6 +391,7 @@ class SessionClient:
             if resp.status_code == 200:
                 data = resp.json()
                 self._user_id = data["user_id"]
+                self._token = data.get("token")
                 self._host_id = data["host_id"]
                 self._reconnect_attempts = 0
                 log.info("Reconnected successfully")
@@ -452,8 +462,15 @@ class SessionClient:
     def get_stream_url(self, video_id: str) -> Optional[str]:
         """Get the HTTP streaming URL for a video on the server."""
         if self._server_url and self._room_code:
-            return f"{self._server_url}/rooms/{self._room_code}/videos/{video_id}"
+            url = f"{self._server_url}/rooms/{self._room_code}/videos/{video_id}"
+            if self._token:
+                url += f"?t={quote(self._token, safe='')}"
+            return url
         return None
+
+    def _auth_headers(self) -> dict:
+        """Headers for create/join requests (server access key, if configured)."""
+        return {"X-RDM-Key": self._access_key} if self._access_key else {}
 
     # ====================================================================
     # Internal: Room Creation/Joining
@@ -477,6 +494,7 @@ class SessionClient:
             resp = requests.post(
                 f"{url}/rooms",
                 json={"password": password, "username": username},
+                headers=self._auth_headers(),
                 timeout=10,
             )
 
@@ -488,6 +506,7 @@ class SessionClient:
             data = resp.json()
             self._room_code = data["room_code"]
             self._user_id = data["user_id"]
+            self._token = data.get("token")
             self._host_id = data["host_id"]
 
             self.signals.room_created.emit(self._room_code, self._user_id)
@@ -509,11 +528,15 @@ class SessionClient:
             resp = requests.post(
                 f"{url}/rooms/{room_code}/join",
                 json={"password": password, "username": username},
+                headers=self._auth_headers(),
                 timeout=10,
             )
 
             if resp.status_code == 429:
                 self.signals.room_error.emit("Too many attempts. Try again later.")
+                return
+            elif resp.status_code == 401:
+                self.signals.room_error.emit("Server access key missing or wrong")
                 return
             elif resp.status_code == 404:
                 self.signals.room_error.emit("Room not found")
@@ -529,6 +552,7 @@ class SessionClient:
             data = resp.json()
             self._room_code = data["room_code"]
             self._user_id = data["user_id"]
+            self._token = data.get("token")
             self._host_id = data["host_id"]
             self._videos = {
                 vid: meta for vid, meta in data.get("videos", {}).items()
@@ -788,6 +812,7 @@ class SessionClient:
                 f"{base_url}/init",
                 json={
                     "user_id": self._user_id,
+                    "token": self._token,
                     "filename": filename,
                     "file_size": file_size,
                     "chunk_size": CHUNK_SIZE,
@@ -926,7 +951,9 @@ class SessionClient:
             filename = meta.get("filename", f"{video_id}.mp4")
             total_size = meta.get("size", 0)
 
-            url = f"{self._server_url}/rooms/{self._room_code}/videos/{video_id}"
+            url = self.get_stream_url(video_id)
+            if not url:
+                raise RuntimeError("Not connected to a room")
             safe_vid = video_id.replace("/", "_").replace("\\", "_").replace("..", "_")
             safe_name = os.path.basename(filename).replace("..", "_")
             local_path = str(self._download_dir / f"{safe_vid}_{safe_name}")
