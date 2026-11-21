@@ -155,6 +155,7 @@ class ConfigManager:
             "liked_clips": [],
             "autoplay": False,
             "favorites_only": False,
+            "scan_subfolders": True,
             "auto_hide_controls": False,
             "startup_mode": "ask",
             "show_advanced_info": False,
@@ -166,6 +167,7 @@ class ConfigManager:
                 "username": "",
                 "last_room_code": "",
             },
+            "target_folder": "",
             "keybinds": {
                 "play_random": "Space",
                 "play_pause": "P",
@@ -183,7 +185,8 @@ class ConfigManager:
                 "open_explorer": "E",
                 "toggle_autoplay": "A",
                 "frame_forward": "Period",
-                "frame_backward": "Comma"
+                "frame_backward": "Comma",
+                "move_to_folder": "T"
             }
         }
         self.config = self.load_config()
@@ -507,6 +510,7 @@ class SettingsDialog(QDialog):
         "toggle_autoplay": "Toggle Autoplay",
         "frame_forward": "Frame Forward",
         "frame_backward": "Frame Backward",
+        "move_to_folder": "Move to Target Folder",
     }
     
     def __init__(self, config_manager, parent=None):
@@ -3036,6 +3040,9 @@ class VideoPlayer(QMainWindow):
         # History tracking
         self.autoplay_enabled = self.config_manager.get("autoplay")
         self.favorites_only = self.config_manager.get("favorites_only") or False
+        self.scan_subfolders = self.config_manager.get("scan_subfolders")
+        if self.scan_subfolders is None:
+            self.scan_subfolders = True
         self.auto_hide_controls = self.config_manager.get("auto_hide_controls") or False
         self.show_advanced_info = self.config_manager.get("show_advanced_info") or False
         self.play_queue = []  # Shuffled list of clips
@@ -3169,7 +3176,12 @@ class VideoPlayer(QMainWindow):
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.select_folder)
         file_menu.addAction(open_action)
-        
+
+        self.target_folder_action = QAction("Select Target Folder...", self)
+        self.target_folder_action.triggered.connect(self.select_target_folder)
+        self._update_target_folder_label()
+        file_menu.addAction(self.target_folder_action)
+
         file_menu.addSeparator()
 
         open_explorer_action = QAction("Open in Explorer", self)
@@ -3188,9 +3200,22 @@ class VideoPlayer(QMainWindow):
         self.favorites_action.setChecked(self.favorites_only)
         self.favorites_action.triggered.connect(self.toggle_favorites_only)
         file_menu.addAction(self.favorites_action)
-        
+
+        self.subfolders_action = QAction("Include Subfolders", self)
+        self.subfolders_action.setCheckable(True)
+        self.subfolders_action.setChecked(self.scan_subfolders)
+        self.subfolders_action.triggered.connect(self.toggle_scan_subfolders)
+        file_menu.addAction(self.subfolders_action)
+
         file_menu.addSeparator()
-        
+
+        rescan_action = QAction("Rescan Clips", self)
+        rescan_action.setShortcut("F5")
+        rescan_action.triggered.connect(self.rescan_clips)
+        file_menu.addAction(rescan_action)
+
+        file_menu.addSeparator()
+
         exit_action = QAction("Exit", self)
         exit_action.setShortcut("Ctrl+Q")
         exit_action.triggered.connect(self.close)
@@ -3247,6 +3272,89 @@ class VideoPlayer(QMainWindow):
             self.config_manager.set("clips_folder", folder)
             self.scan_folder()
             self._update_status_bar()
+
+    def rescan_clips(self):
+        """Re-scan the current clips folder and rebuild the queue"""
+        if not self.clips_folder:
+            self.status_label.setText("⚠ No clips folder selected")
+            return
+        self.scan_folder()
+        self._update_status_bar()
+
+    def toggle_scan_subfolders(self):
+        """Toggle whether subfolders are included in the clip scan"""
+        self.scan_subfolders = not self.scan_subfolders
+        self.config_manager.set("scan_subfolders", self.scan_subfolders)
+        if hasattr(self, "subfolders_action"):
+            self.subfolders_action.setChecked(self.scan_subfolders)
+        self.scan_folder()
+        self._update_status_bar()
+
+    def select_target_folder(self):
+        """Open dialog to select the folder that clips are moved to via the move keybind"""
+        folder = QFileDialog.getExistingDirectory(self, "Select Target Folder")
+        if folder:
+            self.config_manager.set("target_folder", folder)
+            self._update_target_folder_label()
+            self.status_label.setText(f"Target folder set: {os.path.basename(folder)}")
+            QTimer.singleShot(2000, self._update_status_bar)
+
+    def _update_target_folder_label(self):
+        """Sync the menu item text with the currently configured target folder"""
+        if not hasattr(self, "target_folder_action"):
+            return
+        folder = self.config_manager.get("target_folder") or ""
+        if folder:
+            self.target_folder_action.setText(f"Select Target Folder: {os.path.basename(folder)}")
+        else:
+            self.target_folder_action.setText("Select Target Folder...")
+
+    def move_to_target_folder(self):
+        """Move the current clip to the configured target folder, then play the next clip"""
+        if not self.current_video:
+            return
+        if self._playing_remote_clip:
+            return
+
+        target_folder = self.config_manager.get("target_folder") or ""
+        if not target_folder:
+            self.status_label.setText("⚠ No target folder set — use File > Select Target Folder")
+            QTimer.singleShot(2500, self._update_status_bar)
+            return
+
+        if not os.path.isdir(target_folder):
+            self.status_label.setText("⚠ Target folder no longer exists")
+            QTimer.singleShot(2500, self._update_status_bar)
+            return
+
+        filepath = self.current_video
+        filename = os.path.basename(filepath)
+        dest = os.path.join(target_folder, filename)
+        if os.path.exists(dest):
+            base, ext = os.path.splitext(filename)
+            counter = 1
+            while os.path.exists(dest):
+                dest = os.path.join(target_folder, f"{base}_{counter}{ext}")
+                counter += 1
+
+        try:
+            shutil.move(filepath, dest)
+        except Exception as e:
+            self.status_label.setText(f"⚠ Move failed: {e}")
+            QTimer.singleShot(2500, self._update_status_bar)
+            return
+
+        # Remove from queue and file list so it won't appear again this session
+        self.video_files = [f for f in self.video_files if f != filepath]
+        self.play_queue = [f for f in self.play_queue if f != filepath]
+        # play_random_clip() increments before reading, so compensate for the removed entry
+        self.queue_index -= 1
+        self.liked_clips.discard(filepath)
+        self.config_manager.set("liked_clips", list(self.liked_clips))
+
+        self.status_label.setText(f"Moved to {os.path.basename(target_folder)}: {filename}")
+        self._update_clip_counter()
+        self.play_random_clip()
 
     def _show_startup_dialog(self):
         """Show the startup mode selection dialog."""
@@ -3678,6 +3786,7 @@ class VideoPlayer(QMainWindow):
             "toggle_autoplay": self.toggle_autoplay,
             "frame_forward": self._frame_step_forward,
             "frame_backward": self._frame_step_backward,
+            "move_to_folder": self.move_to_target_folder,
         }
         
         # Get keybinds from config
@@ -3708,8 +3817,10 @@ class VideoPlayer(QMainWindow):
             self.video_label.setStyleSheet(f"color: {COLORS['accent_red']}; font-size: 13px; padding: 6px 4px;")
             return
             
-        for file in Path(self.clips_folder).rglob("*"):
-            if file.suffix.lower() in VIDEO_EXTENSIONS:
+        folder = Path(self.clips_folder)
+        iterator = folder.rglob("*") if self.scan_subfolders else folder.iterdir()
+        for file in iterator:
+            if file.is_file() and file.suffix.lower() in VIDEO_EXTENSIONS:
                 self.video_files.append(str(file))
         
         # Prepare shuffled queue
