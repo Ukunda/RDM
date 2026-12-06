@@ -1,5 +1,23 @@
 # Changelog
 
+## [5.0.0] - 2026-12-06
+
+Watch Together no longer needs a server: it now runs peer-to-peer.
+
+### Added
+- **P2P Watch Together** (Session → Watch Together (P2P), Ctrl+Shift+T): direct WebRTC connections, set up by copy-pasting codes — no server to host. The host is the single authority over playback; everyone else sends requests, so several people using the controls at once can't desync each other. Design: `docs/p2p-watch-together.md`.
+- **Watch copies:** big clips (> ~16 Mbit/s) are re-encoded to 1080p HEVC (~6 Mbit/s) on the GPU before sharing — 5-8x smaller, so they stream right away. Uses PyAV (comes with aiortc); nothing to download. Can be switched off in the panel.
+- **Prefetch:** the next clip downloads in the background while the current one plays, so Next starts almost instantly.
+- **Drag & drop** a video onto the P2P panel to show it to everyone immediately — also while another clip is still loading. The prefetched next clip is kept.
+- Medal.tv collection filter (File → Medal Collection, Windows).
+
+### Fixed
+- Frame step is now shared with everyone (exact frame); whoever seeks no longer ends up ~0.35 s ahead.
+- A clip requested by the host was rejected as "too soon" right after a clip change, stalling the round for 15 s.
+
+### Security
+- Peers are untrusted: clip ids/names can't escape the cache folder, sizes and numbers are range-checked, names can't inject HTML into labels, file data is only accepted from the peer it was requested from, connection codes can't be zip bombs, message floods are dropped, and the clip cache is size-limited.
+
 ## [4.6.0] - 2026-04-16
 
 ### Added

@@ -30,7 +30,15 @@ from PySide6.QtWidgets import (
     QDialogButtonBox
 )
 from PySide6.QtCore import Qt, QTimer, QMimeData, QPoint, QPropertyAnimation, QEasingCurve, Signal, QObject, QEvent
-from PySide6.QtGui import QFont, QKeySequence, QIcon, QDrag, QPixmap, QPainter, QShortcut, QAction
+from PySide6.QtGui import QFont, QKeySequence, QIcon, QDrag, QPixmap, QPainter, QShortcut, QAction, QActionGroup
+
+# Medal.tv collections (Windows only; optional)
+try:
+    import medal_collections
+    MEDAL_AVAILABLE = sys.platform == "win32"
+except ImportError:
+    medal_collections = None  # type: ignore[assignment]
+    MEDAL_AVAILABLE = False
 
 # Session (Watch Together) support — imported lazily to keep solo mode clean
 try:
@@ -39,6 +47,13 @@ try:
 except ImportError:
     SessionClient = None  # type: ignore[assignment,misc]
     SESSION_AVAILABLE = False
+
+try:
+    from p2p_panel import P2PController, P2PPanel
+    P2P_AVAILABLE = True
+except ImportError as _p2p_err:  # aiortc missing
+    P2P_AVAILABLE = False
+    P2P_IMPORT_ERROR = str(_p2p_err)
 
 # Help python-mpv find libmpv on each platform
 if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
@@ -99,12 +114,13 @@ class PlayerSignals(QObject):
     duration_changed = Signal(float)
     eof_reached = Signal()
     playback_state_changed = Signal(bool) # True = playing, False = paused
+    medal_collections_loaded = Signal(object)  # list[medal_collections.MedalCollection]
 
 # ============================================================================
 # Constants
 # ============================================================================
 
-VERSION = "4.5.0"
+VERSION = "5.0.0"
 GITHUB_REPO = "Ukunda/RDM"
 
 VIDEO_EXTENSIONS = {
@@ -156,6 +172,7 @@ class ConfigManager:
             "autoplay": False,
             "favorites_only": False,
             "scan_subfolders": True,
+            "medal_collection": "",  # Medal collection id to filter by ("" = all clips)
             "auto_hide_controls": False,
             "startup_mode": "ask",
             "show_advanced_info": False,
@@ -3051,6 +3068,9 @@ class VideoPlayer(QMainWindow):
         self.scan_subfolders = self.config_manager.get("scan_subfolders")
         if self.scan_subfolders is None:
             self.scan_subfolders = True
+        self.medal_collection_id = self.config_manager.get("medal_collection") or ""
+        self.medal_collections = {}  # collection id -> MedalCollection
+        self._medal_loading = False
         self.auto_hide_controls = self.config_manager.get("auto_hide_controls") or False
         self.show_advanced_info = self.config_manager.get("show_advanced_info") or False
         self.play_queue = []  # Shuffled list of clips
@@ -3066,6 +3086,8 @@ class VideoPlayer(QMainWindow):
         self._session_active = False
         self._ignore_remote = False  # Prevent echo loops
         self._session_panel = None
+        self._p2p = None
+        self._p2p_panel = None
         self._session_shared_pool = False  # Shared random pool mode
         self._playing_remote_clip = False  # True when current clip came from another user
         self._session_phase = SessionPhase.IDLE
@@ -3089,6 +3111,7 @@ class VideoPlayer(QMainWindow):
         # Setup UI (must come before MPV init so video_frame exists)
         self._setup_ui()
         self._create_menu_bar()
+        self.player_signals.medal_collections_loaded.connect(self._on_medal_collections_loaded)
         self._apply_global_styles()
 
         # MPV instance and player — create AFTER UI is fully styled
@@ -3215,6 +3238,14 @@ class VideoPlayer(QMainWindow):
         self.subfolders_action.triggered.connect(self.toggle_scan_subfolders)
         file_menu.addAction(self.subfolders_action)
 
+        # Medal collection filter — filled once Medal's DB has been read
+        self.medal_menu = None
+        if MEDAL_AVAILABLE:
+            self.medal_menu = file_menu.addMenu("Medal Collection")
+            self.medal_menu.menuAction().setVisible(False)
+            self.medal_action_group = QActionGroup(self)
+            self.medal_action_group.setExclusive(True)
+
         file_menu.addSeparator()
 
         rescan_action = QAction("Rescan Clips", self)
@@ -3251,6 +3282,14 @@ class VideoPlayer(QMainWindow):
             self.toggle_session_action.setCheckable(True)
             self.toggle_session_action.triggered.connect(self._toggle_session_panel)
             session_menu.addAction(self.toggle_session_action)
+
+        if P2P_AVAILABLE:
+            menu = getattr(self, '_session_menu', None) or navbar.addMenu("Session")
+            self.toggle_p2p_action = QAction("Watch Together (P2P)", self)
+            self.toggle_p2p_action.setShortcut("Ctrl+Shift+T")
+            self.toggle_p2p_action.setCheckable(True)
+            self.toggle_p2p_action.triggered.connect(self._toggle_p2p_panel)
+            menu.addAction(self.toggle_p2p_action)
 
     def show_settings_dialog(self):
         """Show the settings dialog"""
@@ -3704,6 +3743,13 @@ class VideoPlayer(QMainWindow):
             self._session_panel.setVisible(False)
             top_layout.addWidget(self._session_panel)
 
+        # Watch Together P2P panel (hidden by default)
+        if P2P_AVAILABLE:
+            self._p2p = P2PController(self, self.config_manager)
+            self._p2p_panel = P2PPanel(self._p2p, self.config_manager, COLORS, self)
+            self._p2p_panel.setVisible(False)
+            top_layout.addWidget(self._p2p_panel)
+
     def _apply_global_styles(self):
         """Apply global application styles"""
         self.setStyleSheet(f"""
@@ -3833,7 +3879,8 @@ class VideoPlayer(QMainWindow):
         
         # Prepare shuffled queue
         self._refresh_queue()
-        
+        self._load_medal_collections_async()
+
         count = len(self.video_files)
         self.video_label.setText(f"📁  Found {count:,} clips — Ready to play")
         self.video_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px; padding: 6px 4px;")
@@ -3849,7 +3896,13 @@ class VideoPlayer(QMainWindow):
         # Filter by favorites if enabled
         if self.favorites_only:
             available_clips = [f for f in available_clips if f in self.liked_clips]
-        
+
+        # Filter by Medal collection if one is selected (and known)
+        collection = self.medal_collections.get(self.medal_collection_id) if self.medal_collection_id else None
+        if collection is not None:
+            normalize = medal_collections.normalize_path
+            available_clips = [f for f in available_clips if normalize(f) in collection.paths]
+
         if not available_clips:
             self.play_queue = []
             self.queue_index = -1
@@ -3908,6 +3961,9 @@ class VideoPlayer(QMainWindow):
 
     def play_random_clip(self):
         """Play next random clip from shuffled queue"""
+        if self._p2p_active():
+            self._p2p.user_next()
+            return
         # Block if session is busy with another clip-change
         if self._session_phase != SessionPhase.IDLE:
             self._operation_status = f"⏳ {self._session_phase.value} in progress..."
@@ -3974,6 +4030,9 @@ class VideoPlayer(QMainWindow):
 
     def play_previous_clip(self):
         """Navigate to the previous clip in queue"""
+        if self._p2p_active():
+            self.status_label.setText("Zurück geht in der gemeinsamen Runde nicht")
+            return
         if self._session_phase != SessionPhase.IDLE:
             self._operation_status = f"⏳ {self._session_phase.value} in progress..."
             self.status_label.setText(self._operation_status)
@@ -4025,6 +4084,93 @@ class VideoPlayer(QMainWindow):
             self.video_label.setText(f"📁  {len(self.play_queue)} clips ready")
             self.status_label.setText("Showing all clips")
         
+        QTimer.singleShot(2000, self._update_status_bar)
+
+    # ---------------------------------------------------------------- Medal
+
+    def _load_medal_collections_async(self):
+        """Read Medal's collections in a background thread (result via signal)."""
+        if not MEDAL_AVAILABLE or self._medal_loading:
+            return
+        self._medal_loading = True
+
+        def worker():
+            try:
+                result = medal_collections.load_collections()
+            except Exception as e:  # load_collections already guards; belt and braces
+                logging.warning(f"Medal collections load failed: {e}")
+                result = []
+            self.player_signals.medal_collections_loaded.emit(result)
+
+        threading.Thread(target=worker, daemon=True, name="medal-collections").start()
+
+    def _on_medal_collections_loaded(self, collections):
+        """Main thread: store collections, rebuild menu, re-apply filter."""
+        self._medal_loading = False
+        old_paths = None
+        old = self.medal_collections.get(self.medal_collection_id)
+        if old is not None:
+            old_paths = old.paths
+        self.medal_collections = {c.id: c for c in collections}
+        self._rebuild_medal_menu()
+
+        new = self.medal_collections.get(self.medal_collection_id)
+        new_paths = new.paths if new is not None else None
+        # Only reshuffle if the active filter's clip set actually changed
+        if self.medal_collection_id and new_paths != old_paths:
+            self._refresh_queue()
+            self._update_clip_counter()
+            self._update_status_bar()
+            if new is not None:
+                self.video_label.setText(f"🏷  Medal: {new.name} — {len(self.play_queue)} clips")
+
+    def _rebuild_medal_menu(self):
+        if self.medal_menu is None:
+            return
+        for action in self.medal_action_group.actions():
+            self.medal_action_group.removeAction(action)
+        self.medal_menu.clear()
+        if not self.medal_collections:
+            self.medal_menu.menuAction().setVisible(False)
+            return
+
+        def add(label, cid):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(cid == self.medal_collection_id)
+            action.triggered.connect(lambda _checked=False, c=cid: self.set_medal_collection(c))
+            self.medal_action_group.addAction(action)
+            self.medal_menu.addAction(action)
+
+        add("All Clips", "")
+        self.medal_menu.addSeparator()
+        for c in self.medal_collections.values():
+            add(f"{c.name}  ({len(c.paths)})", c.id)
+        if self.medal_collection_id not in self.medal_collections:
+            # Selected collection no longer exists in Medal: show all
+            self.medal_action_group.actions()[0].setChecked(True)
+        self.medal_menu.menuAction().setVisible(True)
+
+    def set_medal_collection(self, collection_id: str):
+        """Only play clips from the given Medal collection ("" = all)."""
+        self.medal_collection_id = collection_id
+        self.config_manager.set("medal_collection", collection_id)
+        self._refresh_queue()
+        self._update_clip_counter()
+
+        collection = self.medal_collections.get(collection_id)
+        if collection is None:
+            self.video_label.setText(f"📁  {len(self.play_queue)} clips ready")
+            self.video_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px; padding: 6px 4px;")
+            self.status_label.setText("Medal filter off")
+        elif not self.play_queue:
+            self.video_label.setText(f"🏷  No clips from '{collection.name}' in this folder")
+            self.video_label.setStyleSheet(f"color: {COLORS['accent_orange']}; font-size: 13px;")
+            self.status_label.setText(f"Medal: {collection.name}")
+        else:
+            self.video_label.setText(f"🏷  Medal: {collection.name} — {len(self.play_queue)} clips")
+            self.video_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px; padding: 6px 4px;")
+            self.status_label.setText(f"Medal: {collection.name}")
         QTimer.singleShot(2000, self._update_status_bar)
 
     def open_current_in_explorer(self):
@@ -4190,6 +4336,9 @@ class VideoPlayer(QMainWindow):
     def _on_video_finished(self):
         self._heartbeat_timer.stop()
         self._prefetch_timer.stop()
+        if self._p2p_active():
+            self._p2p.on_eof()
+            return
         if self.autoplay_enabled:
             # In a session, only the host triggers autoplay
             client = self._get_session_client()
@@ -4244,6 +4393,9 @@ class VideoPlayer(QMainWindow):
         """Toggle between play and pause states"""
         if not self.player:
             return
+        if self._p2p_active():
+            self._p2p.user_toggle()
+            return
         self.player.pause = not self.player.pause
         if not self.player.pause:
             self._session_send_play()
@@ -4260,6 +4412,8 @@ class VideoPlayer(QMainWindow):
         else:
             self.slow_mo_btn.set_speed(1.0)
             self.player.speed = 1.0
+        if self._p2p_active():
+            self._p2p.user_speed(self.player.speed)
 
     def _toggle_slow_motion_keyboard(self):
         """Toggle slow motion via keyboard"""
@@ -4279,6 +4433,8 @@ class VideoPlayer(QMainWindow):
         """Apply the current speed setting from the button"""
         if not self.player:
             return
+        if self._p2p_active():
+            return  # P2P sync owns the speed (incl. small drift nudges)
         speed = self.slow_mo_btn.current_speed
         self.player.speed = speed
 
@@ -4333,6 +4489,8 @@ class VideoPlayer(QMainWindow):
             return
         self.player.pause = True
         self.player.command('frame-step')
+        if self._p2p_active():
+            self._p2p.user_frame_step()
         fps = self._cached_fps or 30
         self.status_label.setText(f"⏭ +1 frame ({fps:.0f}fps)")
         QTimer.singleShot(1000, self._update_status_bar)
@@ -4343,6 +4501,8 @@ class VideoPlayer(QMainWindow):
             return
         self.player.pause = True
         self.player.command('frame-back-step')
+        if self._p2p_active():
+            self._p2p.user_frame_step()
         fps = self._cached_fps or 30
         self.status_label.setText(f"⏮ -1 frame ({fps:.0f}fps)")
         QTimer.singleShot(1000, self._update_status_bar)
@@ -4767,6 +4927,31 @@ class VideoPlayer(QMainWindow):
         dot = "🟢" if connected else "⚫"
         self._session_menu.setTitle(f"{dot} Session")
 
+    def _p2p_active(self) -> bool:
+        return self._p2p is not None and self._p2p.active
+
+    def _toggle_p2p_panel(self):
+        if self._p2p_panel:
+            visible = not self._p2p_panel.isVisible()
+            self._p2p_panel.setVisible(visible)
+            if hasattr(self, 'toggle_p2p_action'):
+                self.toggle_p2p_action.setChecked(visible)
+
+    def p2p_pick_next_clip(self):
+        """P2P: the host asked us for the next clip. Returns a path or None."""
+        if not self.play_queue:
+            self._refresh_queue()
+        for _ in range(len(self.play_queue)):
+            self.queue_index += 1
+            if self.queue_index >= len(self.play_queue):
+                return None  # our list is used up for this round
+            path = self.play_queue[self.queue_index]
+            if os.path.exists(path):
+                # current_video is set by the P2P controller once this clip
+                # actually plays (it may be prepared as the *next* clip).
+                return path
+        return None
+
     def _get_session_client(self):
         """Get the active session client, or None."""
         if self._session_panel and self._session_panel.session_client:
@@ -4802,6 +4987,9 @@ class VideoPlayer(QMainWindow):
 
     def _session_send_seek(self, position):
         """Notify the session that we seeked."""
+        if self._p2p_active():
+            self._p2p.user_seek(position)
+            return
         if self._ignore_remote:
             return
         client = self._get_session_client()
@@ -4812,6 +5000,9 @@ class VideoPlayer(QMainWindow):
 
     def _session_send_speed(self, speed):
         """Notify the session of speed change."""
+        if self._p2p_active():
+            self._p2p.user_speed(speed)
+            return
         if self._ignore_remote:
             return
         client = self._get_session_client()
@@ -4984,6 +5175,8 @@ class VideoPlayer(QMainWindow):
         # Clean up session
         if self._session_panel:
             self._session_panel.cleanup()
+        if self._p2p is not None:
+            self._p2p.leave()
         if self.player:
             try:
                 self.player.terminate()
