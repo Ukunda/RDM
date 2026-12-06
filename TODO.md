@@ -25,7 +25,7 @@ Design: docs/p2p-watch-together.md — Branch: feature/p2p-watch-together
 
 ✅ Sync-Core (HostAuthority, Intents, ClockSync, Follower, ReadyGate) + Tests
 ✅ WebRTC-Verbindung per Copy-Paste-Codes (aiortc, STUN), Host-Relay, Streaming
-✅ P2P-Panel + Hooks im Player (Ctrl+Shift+T)
+✅ P2P-Panel + Hooks im Player (Ctrl+T)
 ✅ Watch-Kopien: große Clips vor dem Senden auf 1080p HEVC verkleinern
    (PyAV, GPU-Encoder, kein ffmpeg-Download nötig), abschaltbar im Panel
 ✅ Drag & Drop eines Clips ins P2P-Panel (ersetzt den laufenden Clip, auch während er lädt)
@@ -33,7 +33,7 @@ Design: docs/p2p-watch-together.md — Branch: feature/p2p-watch-together
 ✅ Sync-Bugs: Frame-Step wird geteilt, Seek ohne 0,35-s-Versatz
 ✅ Härtung gegen böswillige Peers (Pfade, Zahlen, Namen, Codes, Flooding, Speicher)
 
-🔲🔴 PyInstaller-EXE mit aiortc/PyAV bauen und testen (Spec ist angepasst, ungetestet)
+✅ PyInstaller-EXE mit aiortc/PyAV gebaut und getestet (5.0.0)
 🔲🟡 Alle pausieren, wenn jemand hängt (z. B. Seek hinter den Download)
 
 🔲🔴 Committen + mergen (p2p/, p2p_panel.py, tests/, docs/ sind noch untracked)
@@ -42,9 +42,8 @@ Design: docs/p2p-watch-together.md — Branch: feature/p2p-watch-together
    turn_url/turn_user/turn_pass wird schon gelesen, aber kein UI).
    Nötig für CGNAT/DS-Lite/Mobilfunk.
 🔲🟡 Wiederverbinden nach Verbindungsabbruch (Host-Abgang beendet die Runde)
-🔲🟢 Alten Server-Modus entfernen (session_client.py, server/, SessionPhase,
-   _ignore_remote), sobald P2P sich bewährt hat
-🔲🟢 scripts/_p2p_patch_player.py löschen (einmaliges Patch-Skript)
+✅ Alter Server-Modus aus Player und Build entfernt (5.0.1), Code liegt
+   als Referenz in legacy/server_mode/
 
 ═══════════════════════════════════════════════
   OPEN — FEATURES
@@ -69,7 +68,6 @@ Design: docs/p2p-watch-together.md — Branch: feature/p2p-watch-together
    Vorgeschlagene Aufteilung:
    - config.py: ConfigManager + COLORS + Defaults (~200 LOC)
    - widgets.py: StyledButton, ClickableSlider, ButtonBar, Dialoge, Overlay (~800 LOC)
-   - session_panel.py: SessionPanel (~500 LOC)
    - player.py: VideoPlayer (~2000 LOC)
    - main.py: Entry-Point, Argument-Parsing, Logging (~50 LOC)
    Timing: Nach Feature-Freeze.

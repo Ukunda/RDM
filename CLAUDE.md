@@ -16,14 +16,6 @@ build.bat
 python scripts/download_mpv.py
 ```
 
-**Server (legacy Watch Together, being replaced by P2P):**
-```bash
-cd server
-cp .env.example .env
-docker compose up -d
-# or: python server.py  (runs on 0.0.0.0:8765)
-```
-
 Tests exist only for the P2P Watch Together code (`tests/`):
 ```bash
 pip install pytest
@@ -34,23 +26,20 @@ Everything else is validated by running the app.
 ## Architecture
 
 The client app:
-- `random_clip_player.py` (~6000 LOC) — all UI, playback, and file management
-- `p2p/` + `p2p_panel.py` — **P2P Watch Together** (WebRTC, no server). The current multiplayer design
-- `session_client.py` (~1100 LOC) — legacy server-based Watch Together (WebSocket + HTTP)
+- `random_clip_player.py` (~3300 LOC) — all UI, playback, and file management
+- `p2p/` + `p2p_panel.py` — **P2P Watch Together** (WebRTC, no server)
 - `medal_collections.py` — optional Medal.tv collection filter (Windows)
 
-The legacy server is a standalone FastAPI app in `server/server.py`. It was hosted on Hetzner, which is gone; it's kept until P2P replaces it.
+`legacy/server_mode/` holds the archived server-based Watch Together (`session_client.py`, the FastAPI `server/`, and the code cut out of the player). It is reference only: not imported, not built, not maintained. The fully wired version is git tag `v5.0.0`.
 
 ### Key Classes (random_clip_player.py)
 
 | Class | Purpose |
 |---|---|
-| `ConfigManager` (line ~137) | JSON config with debounced saves, deep-merge for upgrades |
-| `VideoPlayer` (line ~3016) | QMainWindow — owns the MPV player, queue, and all UI |
+| `ConfigManager` (line ~132) | JSON config with debounced saves, deep-merge for upgrades |
+| `VideoPlayer` (line ~1573) | QMainWindow — owns the MPV player, queue, and all UI |
 | `SettingsDialog` (line ~489) | Preferences + keybind remapping |
-| `SessionPanel` (line ~1595) | Watch Together sidebar |
-| `TransferOverlay` (line ~940) | Upload/download progress overlay |
-| `UpdateChecker` (line ~2786) | GitHub release polling + in-place EXE swap (Windows) |
+| `UpdateChecker` (line ~1343) | GitHub release polling + in-place EXE swap (Windows) |
 
 ### Config & Keybinds Flow
 
@@ -78,17 +67,6 @@ The legacy server is a standalone FastAPI app in `server/server.py`. It was host
 - `p2p/` is Qt-free and runs on its own asyncio `LoopThread`; `p2p_panel._Bridge` re-emits events as Qt signals
 - In `random_clip_player.py`, input handlers check `_p2p_active()` first and forward to `self._p2p.user_*()`
 
-### Watch Together (legacy server mode)
-
-Uses `SessionPhase` enum (`IDLE → UPLOADING → DOWNLOADING → READY_WAIT → SYNCING`) to gate state transitions. Key flow:
-
-1. **Upload:** Chunked 5 MB chunks via `/init-chunked-upload` → `/upload/{id}/{index}` → `/complete`. Resumable via GET `/upload/{id}/status`
-2. **Ready-sync:** Server waits for all users to send `ready` → broadcasts `all_ready` → synchronized play starts
-3. **Prefetch:** After a clip starts playing, the next clip is pre-uploaded in background; a cache hit skips the upload entirely on `play_next`
-4. **Desync correction:** 5-second heartbeat with RTT-compensated position sync
-
-`SessionClient` communicates with `VideoPlayer` exclusively via Qt signals (defined in `SessionSignals`). `VideoPlayer` never calls blocking network code on the main thread.
-
 ### Thread Safety Rule
 
 Long operations (network, file I/O) must run in `QThread` or `threading.Thread`. Results come back via Qt signals. This is the established pattern throughout — follow it when adding new async operations.
@@ -103,6 +81,6 @@ Long operations (network, file I/O) must run in `QThread` or `threading.Thread`.
 
 ## Open Work (TODO.md)
 
-- **Module split** (`random_clip_player.py` → `config.py`, `widgets.py`, `session_panel.py`, `player.py`, `main.py`) is planned post-feature-freeze — do not refactor prematurely
-- Finish P2P Watch Together: merge, TURN settings UI, then remove the legacy server mode (`session_client.py`, `server/`, `SessionPhase`)
+- **Module split** (`random_clip_player.py` → `config.py`, `widgets.py`, `player.py`, `main.py`) is planned post-feature-freeze — do not refactor prematurely
+- Finish P2P Watch Together: merge, TURN settings UI, reconnect
 - Video queue with visible drag-to-reorder widget

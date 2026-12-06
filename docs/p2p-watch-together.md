@@ -1,8 +1,9 @@
 # Watch Together (P2P) — Design
 
 Status: implemented (v5.0.0) on branch `feature/p2p-watch-together`, not yet merged.
-Replaces the server-based Watch Together (`session_client.py` + `server/`),
-which needed a hosted relay (the Hetzner box, now gone).
+Replaces the server-based Watch Together, which needed a hosted relay (the
+Hetzner box, now gone). That code is archived in `legacy/server_mode/` since
+5.0.1 (not built).
 
 ## Why
 
@@ -51,7 +52,7 @@ The rework has two goals:
 | `p2p/watchcopy.py` | Shrinks big clips before sharing (PyAV, HEVC on the GPU) | no |
 | `p2p/session.py` | `P2PSession`: host/guest protocol, clip rotation, file serving/relay | no |
 | `p2p_panel.py` | `P2PController` (drives mpv from the shared state) and `P2PPanel` (sidebar UI) | yes |
-| `random_clip_player.py` | Hooks: menu entry (Ctrl+Shift+T), input handlers forward to the controller while `_p2p_active()` | yes |
+| `random_clip_player.py` | Hooks: menu entry (Ctrl+T), input handlers forward to the controller while `_p2p_active()` | yes |
 
 Everything below `p2p_panel.py` is Qt-free and unit-testable.
 
@@ -399,9 +400,4 @@ python -m pytest tests -q
 - A drop within 2 s of the last clip change is rejected (spam guard); the
   user has to drop again.
 - **One invite code per guest**, exchanged by hand.
-- **Coexists with the old server mode** for now (both menu entries exist).
-  Removing `session_client.py`, `server/` and the `SessionPhase` code is a
-  follow-up once P2P is proven.
 - UI strings in the P2P panel are German only.
-- `scripts/_p2p_patch_player.py` is the one-off script that inserted the hooks
-  into `random_clip_player.py`; it can be deleted once merged.

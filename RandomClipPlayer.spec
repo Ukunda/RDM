@@ -20,11 +20,11 @@ a = Analysis(
     binaries=([('lib/libmpv.dylib', 'lib')] if __import__('sys').platform == 'darwin' else []) + _p2p_bins,
     datas=[('lib', 'lib')] + _p2p_datas,
 
-    hiddenimports=['session_client', 'p2p_panel', 'p2p.session', 'p2p.watchcopy'] + _p2p_hidden,
+    hiddenimports=['p2p_panel', 'p2p.session', 'p2p.watchcopy'] + _p2p_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['session_client', 'legacy'],   # archived server mode, see legacy/
     noarchive=False,
     optimize=0,
 )
@@ -59,6 +59,6 @@ app = BUNDLE(
     info_plist={
         'NSHighResolutionCapable': True,
         'LSUIElement': False,
-        'CFBundleShortVersionString': '5.0.0',
+        'CFBundleShortVersionString': '5.0.1',
     },
 )

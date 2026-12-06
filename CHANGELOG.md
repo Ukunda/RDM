@@ -1,5 +1,19 @@
 # Changelog
 
+## [5.0.1] - 2026-12-06
+
+### Removed
+- The old server-based Watch Together (Session → Toggle Session Panel). Its server is gone, so it could not work anymore. The code is archived in `legacy/server_mode/` for reference and is no longer part of the app.
+
+### Changed
+- Session → **Watch Together** is now on **Ctrl+T** (was Ctrl+Shift+T).
+- Viewer startup mode ("Nur zuschauen") opens the Watch Together panel.
+- Scroll-wheel speed changes are shared in a Watch Together session.
+
+### Fixed
+- Frame step, skip and seeking after Stop (no clip loaded) no longer throw errors.
+- Watch Together clock sync could be off by 0.1-0.25 s when the first time checks happened during a file transfer; it now only trusts the fastest round trips.
+
 ## [5.0.0] - 2026-12-06
 
 Watch Together no longer needs a server: it now runs peer-to-peer.

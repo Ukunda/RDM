@@ -63,8 +63,8 @@ class ClockSync:
 
     Guest sends ``t0`` (local), host answers with its time ``th``; guest
     receives at ``t1``. offset = th - (t0 + t1) / 2, rtt = t1 - t0.
-    The estimate is the median offset of the lowest-RTT samples, which
-    filters out samples delayed by a busy file channel.
+    The estimate is the median offset of the samples whose RTT is close to
+    the lowest one, which filters out samples delayed by a busy file channel.
     """
 
     def __init__(self, keep: int = 20, best: int = 5):
@@ -81,7 +81,12 @@ class ClockSync:
         self._samples.append((rtt, offset))
         if len(self._samples) > self._keep:
             self._samples.pop(0)
-        best = sorted(self._samples)[: self._best]
+        # Only samples whose round trip is close to the fastest one: a slow
+        # round trip is usually delayed on one side only (busy file channel),
+        # which skews its offset by up to rtt/2.
+        ordered = sorted(self._samples)
+        limit = ordered[0][0] * 1.5 + 0.005
+        best = [s for s in ordered if s[0] <= limit][: self._best]
         self.offset = statistics.median(o for _, o in best)
         self.rtt = statistics.median(r for r, _ in best)
         self.synced = True

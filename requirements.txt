@@ -2,10 +2,6 @@ PySide6
 python-mpv>=1.0.1
 pyinstaller>=5.0.0
 
-# Watch Together (Session Mode)
-requests>=2.31.0
-websocket-client>=1.7.0
-
 # Watch Together P2P
 aiortc>=1.9
 av>=14            # used directly for watch copies (also an aiortc dependency)

@@ -179,6 +179,18 @@ def test_clock_sync_prefers_low_rtt_samples():
     assert abs(cs.offset - true_offset) < 0.005
 
 
+def test_clock_sync_ignores_few_good_among_many_bad():
+    # Busy start: only 2 clean samples, 6 delayed ones with mid-size RTTs.
+    # The old "median of the 5 lowest RTTs" picked delayed ones.
+    cs = ClockSync()
+    true_offset = -1.5
+    for i, back in enumerate([0.30, 0.45, 0.02, 0.25, 0.60, 0.02, 0.35, 0.50]):
+        t0 = 10.0 + i
+        cs.add_sample(t0, t0 + 0.02 + true_offset, t0 + 0.02 + back)
+    assert abs(cs.offset - true_offset) < 0.005
+    assert cs.rtt < 0.05
+
+
 # --- ReadyGate ------------------------------------------------------------
 
 MB = 1024 * 1024

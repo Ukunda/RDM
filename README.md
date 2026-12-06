@@ -61,18 +61,11 @@ Supports most common video formats including:
 - **MPV Player Engine:** The app now bundles or uses the `libmpv` engine natively.
   - On Windows, the required `mpv-1.dll` should be placed in the `lib/` directory next to the executable or script.
 
-## Watch Together — Self-Hosted Server
+## Watch Together
 
-The Watch Together feature requires a server. See [server/README.md](server/README.md) for full setup instructions.
+Session → Watch Together (Ctrl+T). Watch clips together with up to a few friends, peer-to-peer — no server needed. One person hosts and sends each guest an invite code; the guest sends an answer code back. Details: [docs/p2p-watch-together.md](docs/p2p-watch-together.md).
 
-**Quick start with Docker:**
-```bash
-cd server
-cp .env.example .env   # edit password/settings
-docker compose up -d
-```
-
-The server runs on port **8765** by default and handles room management, WebSocket signaling, and chunked video relay.
+The old server-based Watch Together is archived in `legacy/server_mode/` (reference only, not built).
 
 ## Keyboard Shortcuts
 
@@ -102,13 +95,13 @@ All shortcuts can be customized in Settings → Preferences (Ctrl+,)
 
 ```
 random_clip_player.py   # Main application entry point
-session_client.py       # Watch Together networking module
+p2p/, p2p_panel.py      # Watch Together (peer-to-peer)
 requirements.txt        # Python dependencies
 build.bat               # Nuitka build script
 RandomClipPlayer.spec   # PyInstaller spec (alternative build)
 pyrightconfig.json      # Type checker config
 lib/                    # Bundled mpv-1.dll
-server/                 # Watch Together server (FastAPI + Docker)
+legacy/                 # Archived code (old Watch Together server mode), not built
 docs/                   # Dev docs (implementation plan, MPV notes)
 scripts/                # Dev/migration scripts
 ```
