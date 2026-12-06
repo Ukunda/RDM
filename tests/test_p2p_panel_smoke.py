@@ -104,6 +104,7 @@ def test_host_and_guest_play_together(tmp_path):
     w = {}
     for n in ("H", "G"):
         cfg = FakeCfg(str(tmp_path / n))
+        cfg.data["p2p"] = {"share_clips": True}   # G gives its clips to the round
         win = FakeWindow(cfg, str(clip) if n == "G" else None)
         ctl = P2PController(win, cfg)
         panel = P2PPanel(ctl, cfg, COLORS, win)

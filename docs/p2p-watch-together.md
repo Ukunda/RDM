@@ -130,9 +130,9 @@ Applying a received state never sends a message, so echo loops can't happen
 ### Shared clock
 
 Guests ping the host (every 0.5 s for the first 8, then every 5 s).
-`ClockSync` estimates `host_time - local_time` NTP-style, using the median
-offset of the 5 lowest-RTT samples out of the last 20 — this filters out
-samples delayed by a busy file channel.
+`ClockSync` estimates `host_time - local_time` NTP-style: the median offset
+of (up to 5) samples whose RTT is within 1.5x + 5 ms of the lowest RTT, out of
+the last 20 — this filters out samples delayed by a busy file channel.
 
 ### Follower (local correction)
 
@@ -163,21 +163,42 @@ state was playing, else a `seek` — so everyone shows the same frame.
 
 ### Who picks the next clip
 
-There's no shared pool on a server. Clips come from participants' own
-libraries in **round-robin**:
+There's no shared pool on a server. Clips come from the **contributors'**
+own libraries in **round-robin**. Contributors are the host, plus — if the
+host allows guest clips — every guest who opted in to share theirs (see Room
+settings).
 
-1. Anyone presses **Nächster Clip** (or the host's autoplay fires at EOF) →
+1. Anyone presses **Nächster Clip** (or autoplay fires at the host's EOF) →
    `next` to host. If a next clip is already reserved (see Prefetch), it
    starts right away and steps 2–4 are skipped.
 2. Host asks the next contributor in rotation (`provide_clip`).
 3. That client takes the next file from its own shuffled queue
-   (`VideoPlayer.p2p_pick_next_clip`) and shares it, or answers `no_clip`.
+   (`VideoPlayer.p2p_pick_next_clip`; reshuffled when used up, like solo
+   mode) and shares it, or answers `no_clip` (empty or missing folder).
 4. No answer within 15 s, or `no_clip` → host asks the next person.
-   Nobody has clips left → notice "Mischt eure Listen neu".
+   Nobody has clips → notice "Mischt eure Listen neu".
 
 An *unrequested* clip (drag & drop) within 2 s of the last clip change is
 rejected with a notice (spam guard). Answers to the host's own requests are
 never rejected. "Previous clip" is disabled in a session.
+
+### Room settings
+
+Settings of the whole round live on the host (`P2PSession.room`), are sent
+in `welcome` and as `room` whenever they change; the player shows them, never
+the other way round:
+
+| Setting | Who may change it | Meaning |
+|---|---|---|
+| `autoplay` | anyone (Auto button / A key, `set_room`) | At the end of a clip the host requests the next one. The Auto button shows the round's value; leaving the round restores your own. |
+| `guest_clips` | host only (checkbox "Auch Clips der Gäste verwenden", config `p2p.guest_clips`, default on) | Off: the rotation only uses the host's clips. |
+
+Per guest, **opt-in**: "Meine Clips in die Runde geben" (config
+`p2p.share_clips`, default **off**). Sent in `hello` and as `share` when
+toggled; the host marks sharing guests in the user list. A guest who doesn't
+share is never asked for a clip. If the asked guest stops sharing (or the
+host turns guest clips off), the host asks the next contributor at once.
+Drag & drop is not affected: anyone can always show a clip that way.
 
 ### Clip identity and transfer
 
@@ -316,9 +337,12 @@ The panel shows it as "Als Nächstes: …".
 
 | Type | Direction | Payload |
 |---|---|---|
-| `hello` | guest → host | `user_id`, `name` |
-| `welcome` | host → guest | `host_id`, `you` (id the host assigned), `users`, `state`, `clip`, `next` |
-| `users` | host → all | user list |
+| `hello` | guest → host | `user_id`, `name`, `share` (opt-in) |
+| `welcome` | host → guest | `host_id`, `you` (id the host assigned), `users`, `room`, `state`, `clip`, `next` |
+| `users` | host → all | user list (`id`, `name`, `host`, `share`) |
+| `room` | host → all | `autoplay`, `guest_clips`, `by` (who changed it) |
+| `set_room` | guest → host | `autoplay` (a guest's `guest_clips` is ignored) |
+| `share` | guest → host | `on`: guest opts in/out of sharing its clips |
 | `ping` / `pong` | guest ↔ host | `t0` / `t0`, `th` |
 | `intent` | guest → host | `kind`, `base_version`, `position`, `speed` |
 | `state` | host → all | full `PlaybackState` |
@@ -382,6 +406,9 @@ python -m pytest tests -q
 - `tests/test_prefetch_and_safety.py` — prefetch and promotion, drop keeps
   next, drop while loading, owner's file gone, Next while next is prepared,
   and the validation rules above.
+- `tests/test_room_settings.py` — shared autoplay, host "only my clips",
+  guest opt-in/out, guests can't change `guest_clips`, late joiners get the
+  room.
 
 ## Limits and open points
 

@@ -81,6 +81,7 @@ class SessionEvents:
     def on_clip_progress(self, snapshot: dict): ...
     def on_clip_playable(self, clip_id: str, path: str, partial: bool): ...
     def on_notice(self, text: str): ...
+    def on_room(self, room: dict, by: str): ...             # room settings changed
 
     def on_provide_clip(self, prefetch: bool = False):
         """Pick a clip from your library and ``share_clip(path, prefetch=prefetch)``
@@ -90,7 +91,8 @@ class SessionEvents:
 class P2PSession:
     def __init__(self, name: str, cache_dir: str, events: Optional[SessionEvents] = None,
                  stun: Optional[list] = None, turn_url: str = "", turn_user: str = "",
-                 turn_pass: str = ""):
+                 turn_pass: str = "", share_clips: bool = False, autoplay: bool = False,
+                 guest_clips: bool = True):
         self.name = clean_text(name) or "Gast"
         self.user_id = uuid.uuid4().hex[:8]
         self.events = events or SessionEvents()
@@ -105,6 +107,14 @@ class P2PSession:
         self.next_meta: Optional[ClipMeta] = None
         self.users: dict[str, str] = {self.user_id: self.name}
         self.host_id: Optional[str] = None
+        # Guest: offer my own library to the round (opt-in). The host's
+        # library is always used.
+        self.share_clips = bool(share_clips)
+        # Room settings, owned by the host (guests get a copy):
+        #   autoplay    - next clip starts by itself when one ends
+        #   guest_clips - the rotation also asks guests who share their clips
+        self.room = {"autoplay": bool(autoplay), "guest_clips": bool(guest_clips)}
+        self._sharing: dict[str, bool] = {}           # user id -> shares clips
         # host only
         self.authority: Optional[HostAuthority] = None
         self.gate: Optional[ReadyGate] = None
@@ -174,6 +184,18 @@ class P2PSession:
     def start_without(self, user_id: str):
         """Host: stop waiting for this user."""
         return self._lt.submit(self._start_without(user_id))
+
+    def set_autoplay(self, on: bool):
+        """Anyone: switch autoplay for the whole round."""
+        return self._lt.submit(self._set_room({"autoplay": bool(on)}))
+
+    def set_guest_clips(self, on: bool):
+        """Host: also take clips from guests who share theirs, or only mine."""
+        return self._lt.submit(self._set_room({"guest_clips": bool(on)}))
+
+    def set_share_clips(self, on: bool):
+        """Guest: offer my library to the round (or stop)."""
+        return self._lt.submit(self._set_share(bool(on)))
 
     def close(self):
         fut = self._lt.submit(self._close())
@@ -289,7 +311,7 @@ class P2PSession:
         p = self._pending[kind]
         if p is None:
             p = self._pending[kind] = {"tried": set(), "asked": None, "task": None}
-        order = sorted(self.users)                 # stable order for rotation
+        order = sorted(self._contributors())       # stable order for rotation
         uid = None
         for _ in range(len(order)):
             cand = order[self._rotation % len(order)]
@@ -319,6 +341,50 @@ class P2PSession:
             self.events.on_provide_clip(kind == PREFETCH)
         else:
             self.links[uid].send({"type": "provide_clip", "prefetch": kind == PREFETCH})
+
+    def _contributors(self) -> list:
+        """Whose libraries the rotation uses: the host's, plus guests who
+        share theirs (if the host allows guest clips)."""
+        out = [self.user_id]
+        if self.room["guest_clips"]:
+            out += [uid for uid in self.links if self._sharing.get(uid)]
+        return out
+
+    def _host_reask_if_excluded(self):
+        """Someone asked for a clip is no longer a contributor: ask the next one."""
+        allowed = set(self._contributors())
+        for kind in (NOW, PREFETCH):
+            p = self._pending[kind]
+            if p is not None and p["asked"] is not None and p["asked"] not in allowed:
+                self._host_ask(kind)
+
+    def _room_msg(self, by: str) -> dict:
+        return {"type": "room", "by": by, **self.room}
+
+    def _host_set_room(self, changes: dict, by: str, from_guest: bool = False):
+        new = dict(self.room)
+        if isinstance(changes.get("autoplay"), bool):
+            new["autoplay"] = changes["autoplay"]
+        if isinstance(changes.get("guest_clips"), bool) and not from_guest:
+            new["guest_clips"] = changes["guest_clips"]   # only the host decides this
+        if new == self.room:
+            return
+        self.room = new
+        self._broadcast(self._room_msg(by))
+        self.events.on_room(dict(new), by)
+        self._broadcast({"type": "users", "users": self._user_list()})
+        self.events.on_users(self._user_list())
+        self._host_reask_if_excluded()
+
+    def _host_set_sharing(self, uid: str, on: bool):
+        if self._sharing.get(uid, False) == on:
+            return
+        self._sharing[uid] = on
+        name = self.users.get(uid, "Jemand")
+        self.events.on_notice(f"{name} teilt {'jetzt' if on else 'nicht mehr'} eigene Clips")
+        self._broadcast({"type": "users", "users": self._user_list()})
+        self.events.on_users(self._user_list())
+        self._host_reask_if_excluded()
 
     async def _provide_timeout(self, kind: str, uid: str, delay: float = PROVIDE_TIMEOUT):
         await asyncio.sleep(delay)
@@ -444,7 +510,8 @@ class P2PSession:
                 "Keine Verbindung zustande gekommen. Prüft, ob der Antwort-Code beim Host "
                 "angekommen ist. Hinter strengen Routern (CGNAT/DS-Lite) braucht es einen TURN-Server.")
             return
-        link.send({"type": "hello", "user_id": self.user_id, "name": self.name})
+        link.send({"type": "hello", "user_id": self.user_id, "name": self.name,
+                   "share": self.share_clips})
         self._bg.append(asyncio.ensure_future(self._guest_ping_loop(link)))
 
     async def _guest_ping_loop(self, link: PeerLink):
@@ -461,7 +528,8 @@ class P2PSession:
         return PeerLink(self._config, self._on_message, self._on_binary, self._on_closed)
 
     def _user_list(self) -> list:
-        return [{"id": uid, "name": n, "host": uid == self.host_id}
+        return [{"id": uid, "name": n, "host": uid == self.host_id,
+                 "share": uid == self.host_id or bool(self._sharing.get(uid))}
                 for uid, n in self.users.items()]
 
     def _broadcast(self, msg: dict, exclude: Optional[str] = None):
@@ -476,6 +544,19 @@ class P2PSession:
             self._host_publish(self.authority.apply(it))
         elif self.host_link is not None:
             self.host_link.send(it.to_msg())
+
+    async def _set_room(self, changes: dict):
+        if self.is_host:
+            self._host_set_room(changes, by=self.name)
+        elif self.host_link is not None:
+            self.host_link.send({"type": "set_room", **changes})
+
+    async def _set_share(self, on: bool):
+        self.share_clips = on
+        if self.is_host:
+            return                                # the host's clips are always in
+        if self.host_link is not None and self.connected:
+            self.host_link.send({"type": "share", "on": on})
 
     async def _request_next(self):
         if self.is_host:
@@ -672,8 +753,10 @@ class P2PSession:
             link.peer_id, link.peer_name = uid, clean_text(m.get("name", "")) or "Gast"
             self.links[uid] = link
             self.users[uid] = link.peer_name
+            self._sharing[uid] = m.get("share") is True
             link.send({"type": "welcome", "host_id": self.user_id, "you": uid,
                        "users": self._user_list(),
+                       "room": self._room_msg(""),
                        "state": self.authority.state.to_msg(),
                        "clip": self.current.to_msg() if self.current else None,
                        "next": self.next_meta.to_msg() if self.next_meta else None})
@@ -696,6 +779,11 @@ class P2PSession:
             self._host_offer(meta, link, bool(m.get("prefetch")))
         elif t == "next":
             self._host_next_request()
+        elif t == "set_room":
+            self._host_set_room(m, by=link.peer_name, from_guest=True)
+        elif t == "share":
+            if isinstance(m.get("on"), bool):
+                self._host_set_sharing(uid, m["on"])
         elif t == "no_clip":
             self._host_no_clip(uid, bool(m.get("prefetch")))
         elif t == "preparing":
@@ -725,6 +813,7 @@ class P2PSession:
             if _USER_ID_RE.match(you):
                 self.user_id = you                # host may have assigned a new id
             self._set_users(m.get("users"))
+            self._guest_room(m.get("room"))
             self.connected = True
             self.events.on_connected()
             self._guest_state(PlaybackState.from_msg(m.get("state") or {}))
@@ -736,6 +825,8 @@ class P2PSession:
                 self._guest_set_next(ClipMeta.from_msg(m["next"]))
         elif t == "users":
             self._set_users(m.get("users"))
+        elif t == "room":
+            self._guest_room(m)
         elif t == "state":
             self._guest_state(PlaybackState.from_msg(m))
         elif t == "pong":
@@ -760,9 +851,17 @@ class P2PSession:
     def _set_users(self, users):
         if not isinstance(users, list):
             return
-        self.users = {str(u.get("id", ""))[:16]: clean_text(u.get("name", ""))
-                      for u in users[:MAX_PEERS + 1] if isinstance(u, dict)}
+        users = [u for u in users[:MAX_PEERS + 1] if isinstance(u, dict)]
+        self.users = {str(u.get("id", ""))[:16]: clean_text(u.get("name", "")) for u in users}
+        self._sharing = {str(u.get("id", ""))[:16]: u.get("share") is True for u in users}
         self.events.on_users(self._user_list())
+
+    def _guest_room(self, m):
+        if not isinstance(m, dict):
+            return
+        self.room = {"autoplay": m.get("autoplay") is True,
+                     "guest_clips": m.get("guest_clips") is True}
+        self.events.on_room(dict(self.room), clean_text(m.get("by", "")))
 
     def _guest_set_next(self, meta: Optional[ClipMeta]):
         self.next_meta = meta
@@ -813,6 +912,7 @@ class P2PSession:
             uid = link.peer_id
             if uid and self.links.get(uid) is link:
                 del self.links[uid]
+                self._sharing.pop(uid, None)
                 name = self.users.pop(uid, "Gast")
                 if self.gate is not None:
                     self.gate.remove_peer(uid)

@@ -68,6 +68,7 @@ class _Bridge(QObject):
     notice = Signal(str)
     provide_clip = Signal(bool)     # prefetch?
     next_clip = Signal(object)      # ClipMeta or None
+    room = Signal(dict, str)        # room settings, who changed them
 
 
 class _Events(SessionEvents):
@@ -84,6 +85,7 @@ class _Events(SessionEvents):
     def on_notice(self, text): self.b.notice.emit(text)
     def on_provide_clip(self, prefetch=False): self.b.provide_clip.emit(bool(prefetch))
     def on_next_clip(self, meta): self.b.next_clip.emit(meta)
+    def on_room(self, room, by): self.b.room.emit(dict(room), by)
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +125,7 @@ class P2PController(QObject):
         b.playable.connect(self._on_playable)
         b.provide_clip.connect(self._on_provide_clip)
         b.disconnected.connect(self._on_disconnected)
+        b.room.connect(self._on_room)
 
     # -- lifecycle -------------------------------------------------------
     @property
@@ -146,7 +149,10 @@ class P2PController(QObject):
         self.session = P2PSession(name, cache, _Events(self.bridge),
                                   turn_url=s.get("turn_url", ""),
                                   turn_user=s.get("turn_user", ""),
-                                  turn_pass=s.get("turn_pass", ""))
+                                  turn_pass=s.get("turn_pass", ""),
+                                  share_clips=self.share_clips_enabled,
+                                  autoplay=bool(self.w.autoplay_enabled),
+                                  guest_clips=self.guest_clips_enabled)
         self._timer.start()
         return self.session
 
@@ -162,6 +168,8 @@ class P2PController(QObject):
         self.current = None
         self._loaded = None
         self.w._playing_remote_clip = False
+        # Autoplay was the round's setting: back to my own.
+        self._show_autoplay(bool(self.cfg.get("autoplay")))
 
     # -- input from the player window (main thread) ----------------------
     def _hold(self):
@@ -204,12 +212,34 @@ class P2PController(QObject):
         # While playing: pause there. While paused: an exact seek to the frame.
         self.session.intent("pause" if st.playing else "seek", position=float(pos))
 
+    def user_autoplay(self, on: bool):
+        """Auto button / A key: autoplay is a setting of the whole round."""
+        self.session.set_autoplay(on)
+
+    def _show_autoplay(self, on: bool):
+        """Show the round's autoplay on the player's Auto button (no echo)."""
+        self.w.autoplay_enabled = on
+        btn = getattr(self.w, "autoplay_btn", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(on)
+            btn.blockSignals(False)
+
+    def _on_room(self, room: dict, by: str):
+        if self.session is None:
+            return
+        on = bool(room.get("autoplay"))
+        if on != bool(self.w.autoplay_enabled) and by:
+            who = "Du" if by == self.session.name else by
+            self.status.emit(f"🔁 {who}: Autoplay {'an' if on else 'aus'}")
+        self._show_autoplay(on)
+
     def user_next(self):
         self.session.request_next()
         self.status.emit("Nächster Clip angefragt …")
 
     def on_eof(self):
-        if self.is_host and self.w.autoplay_enabled:
+        if self.is_host and self.session.room.get("autoplay"):
             QTimer.singleShot(300, self.user_next)
 
     # -- session events --------------------------------------------------
@@ -260,9 +290,33 @@ class P2PController(QObject):
         return bool(self._settings().get("watch_copy", True))
 
     def set_watch_copy_enabled(self, on: bool):
+        self._save_setting("watch_copy", on)
+
+    def _save_setting(self, key: str, on: bool):
         cfg = dict(self._settings())
-        cfg["watch_copy"] = bool(on)
+        cfg[key] = bool(on)
         self.cfg.set("p2p", cfg)
+
+    # -- whose clips the round uses --------------------------------------
+    @property
+    def share_clips_enabled(self) -> bool:
+        """Guest: my library may be used by the round (opt-in, off by default)."""
+        return bool(self._settings().get("share_clips", False))
+
+    def set_share_clips_enabled(self, on: bool):
+        self._save_setting("share_clips", on)
+        if self.session is not None:
+            self.session.set_share_clips(on)
+
+    @property
+    def guest_clips_enabled(self) -> bool:
+        """Host: also use clips of guests who share theirs."""
+        return bool(self._settings().get("guest_clips", True))
+
+    def set_guest_clips_enabled(self, on: bool):
+        self._save_setting("guest_clips", on)
+        if self.session is not None and self.is_host:
+            self.session.set_guest_clips(on)
 
     def _cancel_watch_copy(self, prefetch: Optional[bool] = None):
         """Cancel running encodes (``None``: both kinds)."""
@@ -433,6 +487,7 @@ class P2PPanel(QFrame):
         b.clip.connect(lambda _m: self._show_progress(True))
         b.state.connect(self._on_state)
         b.next_clip.connect(self._on_next_clip)
+        b.room.connect(self._on_room)
         controller.status.connect(self.log)
 
     # -- widgets ---------------------------------------------------------
@@ -453,6 +508,14 @@ class P2PPanel(QFrame):
         if slot:
             b.clicked.connect(slot)
         return b
+
+    def _check(self, text, checked, slot, tip):
+        box = QCheckBox(text)
+        box.setChecked(checked)
+        box.setToolTip(tip)
+        box.setStyleSheet(f"color: {self.C['text_secondary']}; border: none;")
+        box.toggled.connect(slot)
+        return box
 
     def _code_box(self, placeholder, read_only=False):
         t = QPlainTextEdit()
@@ -540,6 +603,23 @@ class P2PPanel(QFrame):
         self.wc_box.setStyleSheet(f"color: {self.C['text_secondary']}; border: none;")
         self.wc_box.toggled.connect(self.c.set_watch_copy_enabled)
         ss.addWidget(self.wc_box)
+        # Host: whose clips the round uses
+        self.guest_clips_box = self._check(
+            "Auch Clips der Gäste verwenden", self.c.guest_clips_enabled,
+            self.c.set_guest_clips_enabled,
+            "An: Als Nächstes kommen abwechselnd deine Clips und die der Gäste, "
+            "die ihre Clips teilen. Aus: nur deine eigenen Clips.")
+        ss.addWidget(self.guest_clips_box)
+        # Guest: opt-in to give my clips to the round
+        self.share_box = self._check(
+            "Meine Clips in die Runde geben", self.c.share_clips_enabled,
+            self.c.set_share_clips_enabled,
+            "An: Der Host darf als nächsten Clip auch einen aus deinem Clip-Ordner "
+            "nehmen. Aus: es werden nur Clips der anderen gezeigt. Drag & Drop geht immer.")
+        ss.addWidget(self.share_box)
+        self.room_label = self._label("", small=True)
+        self.room_label.setVisible(False)
+        ss.addWidget(self.room_label)
         ss.addWidget(self._label("📂 Clip hierher ziehen, um ihn sofort zu zeigen", small=True))
         ss.addWidget(self._btn("⏭  Nächster Clip", slot=lambda: self.c.user_next()))
         ss.addWidget(self._btn("🚪  Runde verlassen", self.C["accent_red"], self._leave))
@@ -626,6 +706,7 @@ class P2PPanel(QFrame):
         self.start.setVisible(False)
         self.invite.setVisible(True)
         self.session_box.setVisible(True)
+        self._show_role(host=True)
         self.log("🏠 Runde eröffnet. Lade jemanden ein.")
 
     def _make_invite(self):
@@ -674,8 +755,26 @@ class P2PPanel(QFrame):
     def _on_connected(self):
         self.start.setVisible(False)
         self.session_box.setVisible(True)
+        self._show_role(host=self.c.is_host)
         if not self.c.is_host:
             self.log("✅ Verbunden mit dem Host")
+
+    def _show_role(self, host: bool):
+        self.guest_clips_box.setVisible(host)
+        self.share_box.setVisible(not host)
+
+    def _on_room(self, room: dict, by: str):
+        if self.c.is_host:
+            self.room_label.setVisible(False)
+            return
+        if room.get("guest_clips"):
+            text = ("📂 Deine Clips sind mit in der Runde." if self.share_box.isChecked()
+                    else "📂 Der Host nimmt auch Clips von Gästen, die sie teilen.")
+        else:
+            text = "📂 Der Host zeigt nur seine eigenen Clips."
+        self.share_box.setEnabled(bool(room.get("guest_clips")))
+        self.room_label.setText(text)
+        self.room_label.setVisible(True)
 
     def _on_disconnected(self, reason: str):
         self._err(reason)
@@ -683,7 +782,8 @@ class P2PPanel(QFrame):
     def _on_users(self, users: list):
         self.users_list.clear()
         for u in users:
-            self.users_list.addItem(("👑 " if u.get("host") else "👤 ") + u["name"])
+            share = " · 📂 teilt Clips" if u.get("share") and not u.get("host") else ""
+            self.users_list.addItem(("👑 " if u.get("host") else "👤 ") + u["name"] + share)
 
     def _show_progress(self, on: bool):
         self.progress_box.setVisible(on)

@@ -32,6 +32,7 @@ Design: docs/p2p-watch-together.md — Branch: feature/p2p-watch-together
 ✅ Prefetch: nächster Clip lädt im Hintergrund, Drag & Drop gewinnt immer
 ✅ Sync-Bugs: Frame-Step wird geteilt, Seek ohne 0,35-s-Versatz
 ✅ Härtung gegen böswillige Peers (Pfade, Zahlen, Namen, Codes, Flooding, Speicher)
+✅ Raum-Einstellungen: Autoplay für alle, Host wählt „nur meine Clips“, Gäste teilen per Opt-in (5.1.0)
 
 ✅ PyInstaller-EXE mit aiortc/PyAV gebaut und getestet (5.0.0)
 🔲🟡 Alle pausieren, wenn jemand hängt (z. B. Seek hinter den Download)

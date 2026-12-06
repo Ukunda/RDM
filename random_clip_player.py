@@ -99,7 +99,7 @@ class PlayerSignals(QObject):
 # Constants
 # ============================================================================
 
-VERSION = "5.0.1"
+VERSION = "5.1.0"
 GITHUB_REPO = "Ukunda/RDM"
 
 VIDEO_EXTENSIONS = {
@@ -2328,7 +2328,7 @@ class VideoPlayer(QMainWindow):
             "block_clip": self.block_current_clip,
             "like_clip": self.toggle_like,
             "open_explorer": self.open_current_in_explorer,
-            "toggle_autoplay": self.toggle_autoplay,
+            "toggle_autoplay": self._toggle_autoplay_keyboard,
             "frame_forward": self._frame_step_forward,
             "frame_backward": self._frame_step_backward,
             "move_to_folder": self.move_to_target_folder,
@@ -2491,7 +2491,17 @@ class VideoPlayer(QMainWindow):
             self._operation_status = ""
             self._play_video(self.current_video)
 
+    def _toggle_autoplay_keyboard(self):
+        """A key: flip the Auto button, then act like a click on it."""
+        self.autoplay_btn.setChecked(not self.autoplay_btn.isChecked())
+        self.toggle_autoplay()
+
     def toggle_autoplay(self):
+        if self._p2p_active():
+            # Watch Together: autoplay belongs to the round, the host applies it
+            # and the button follows the round's setting.
+            self._p2p.user_autoplay(self.autoplay_btn.isChecked())
+            return
         self.autoplay_enabled = self.autoplay_btn.isChecked()
         self.config_manager.set("autoplay", self.autoplay_enabled)
         state = "enabled" if self.autoplay_enabled else "disabled"
@@ -3198,7 +3208,10 @@ class VideoPlayer(QMainWindow):
         for _ in range(len(self.play_queue)):
             self.queue_index += 1
             if self.queue_index >= len(self.play_queue):
-                return None  # our list is used up for this round
+                # All played: reshuffle and go on, like solo mode does (else an
+                # autoplay round would just stop).
+                random.shuffle(self.play_queue)
+                self.queue_index = 0
             path = self.play_queue[self.queue_index]
             if os.path.exists(path):
                 # current_video is set by the P2P controller once this clip

@@ -76,7 +76,8 @@ def trio(tmp_path, monkeypatch):
     """Host H + guests A, B, each with a few files; everyone answers requests."""
     monkeypatch.setattr(session_mod, "LOAD_COOLDOWN", 0.3)
     ev = {n: Rec() for n in ("H", "A", "B")}
-    s = {n: P2PSession(n, str(tmp_path / f"cache_{n}"), ev[n], stun=[]) for n in ev}
+    s = {n: P2PSession(n, str(tmp_path / f"cache_{n}"), ev[n], stun=[], share_clips=True)
+         for n in ev}
     files = {n: [] for n in ev}
     for n in ev:
         for i in range(6):

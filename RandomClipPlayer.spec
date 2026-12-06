@@ -59,6 +59,6 @@ app = BUNDLE(
     info_plist={
         'NSHighResolutionCapable': True,
         'LSUIElement': False,
-        'CFBundleShortVersionString': '5.0.1',
+        'CFBundleShortVersionString': '5.1.0',
     },
 )

@@ -129,7 +129,8 @@ def test_codes_roundtrip_and_errors():
 
 def test_next_clip_rotates_over_contributors(tmp_path):
     ev = {n: Rec() for n in ("H", "A", "B")}
-    s = {n: P2PSession(n, str(tmp_path / f"cache_{n}"), ev[n], stun=[]) for n in ev}
+    s = {n: P2PSession(n, str(tmp_path / f"cache_{n}"), ev[n], stun=[], share_clips=True)
+         for n in ev}
     files = {}
     for n in ev:
         f = tmp_path / f"{n}.bin"

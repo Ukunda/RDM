@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.1.0] - 2026-12-06
+
+### Added
+- **Watch Together: whose clips are used.** The host can choose "Auch Clips der Gäste verwenden" (on) or use only their own clips (off).
+- **Guests opt in to share their clips** ("Meine Clips in die Runde geben", off by default). Only guests who opted in are asked for the next clip; the user list marks them with 📂. Drag & drop still works for everyone.
+
+### Fixed
+- **Autoplay in Watch Together:** a guest switching on Auto did nothing (only the host's own setting counted). Autoplay is now a setting of the whole round: anyone can switch it, everyone's Auto button shows it, and the activity log says who changed it. Leaving the round restores your own setting.
+- The **A** key did not toggle autoplay at all (it only re-read the button).
+- Watch Together no longer stops with "Mischt eure Listen neu" when someone's list is used up; their list is reshuffled, like in solo mode.
+
 ## [5.0.1] - 2026-12-06
 
 ### Removed
